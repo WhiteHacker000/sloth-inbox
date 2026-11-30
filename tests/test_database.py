@@ -161,3 +161,37 @@ def test_initialization_adds_processing_tables_without_replacing_existing_rows(
         "Saved before Phase 2"
     )
     assert repository.processing_file_counts("some-directory")["pending"] == 0
+
+
+def test_user_owned_analyses_tasks_and_preferences_are_isolated(tmp_path: Path) -> None:
+    repository = DocumentRepository(tmp_path / "users.db")
+    first_id = repository.save_analysis(
+        "First user source",
+        sample_analysis(),
+        "First",
+        user_id="user-a",
+    )
+    second_id = repository.save_analysis(
+        "Second user source",
+        sample_analysis(),
+        "Second",
+        user_id="user-b",
+    )
+
+    assert repository.get_analysis(first_id, "user-a")["title"] == "First"
+    assert repository.list_analyses(user_id="user-a")[0]["title"] == "First"
+    assert all(
+        item["title"] == "Second"
+        for item in repository.list_analyses(user_id="user-b")
+    )
+    with pytest.raises(AnalysisNotFoundError):
+        repository.get_analysis(first_id, "user-b")
+
+    assert len(repository.list_tasks(user_id="user-a")) == 1
+    assert len(repository.list_tasks(user_id="user-b")) == 1
+    assert len(repository.list_tasks_for_analysis(second_id, "user-a")) == 0
+
+    repository.set_ai_preference("user-a", "hosted")
+    repository.set_ai_preference("user-b", "local")
+    assert repository.get_ai_preference("user-a")["mode"] == "hosted"
+    assert repository.get_ai_preference("user-b")["mode"] == "local"

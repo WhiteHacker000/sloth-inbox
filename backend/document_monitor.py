@@ -3,11 +3,11 @@ import logging
 import os
 import signal
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Callable
 
-from backend.ai import OllamaError, OllamaClient, OllamaModelNotFoundError
+from backend.ai import OllamaClient, OllamaError, OllamaModelNotFoundError
 from backend.analyzer import AnalysisOutputError, TextGenerator, analyze_document
 from backend.config import Settings
 from backend.database import DatabaseError, DocumentRepository

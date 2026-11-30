@@ -2,7 +2,6 @@ import logging
 
 from backend.document_monitor import run_worker
 
-
 if __name__ == "__main__":
     logging.basicConfig(
         level=logging.INFO,

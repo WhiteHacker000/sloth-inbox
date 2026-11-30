@@ -5,7 +5,6 @@ import pytest
 import requests
 from requests.exceptions import JSONDecodeError
 
-from backend.analyzer import analyze_document
 from backend.ai import (
     OllamaClient,
     OllamaError,
@@ -13,6 +12,7 @@ from backend.ai import (
     OllamaResponseError,
     OllamaUnavailableError,
 )
+from backend.analyzer import analyze_document
 from backend.config import Settings
 
 
