@@ -58,7 +58,10 @@ def test_health_and_ready(client: TestClient) -> None:
     assert ready.json()["database"] == "ready"
 
 
-def test_ai_settings_default_and_update_local(client: TestClient) -> None:
+def test_ai_settings_default_and_update_local(
+    client: TestClient, monkeypatch
+) -> None:
+    monkeypatch.setattr(api, "provider_for_mode", lambda *a, **k: FakeProvider())
     assert client.get("/v1/settings/ai").json()["mode"] == "local"
     response = client.put("/v1/settings/ai", json={"mode": "local"})
     assert response.status_code == 200

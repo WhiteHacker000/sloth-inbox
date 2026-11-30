@@ -6,6 +6,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from backend.ai import OllamaError
 from backend.auth import authenticated_user
 from backend.briefing import build_daily_briefing
 from backend.config import Settings
@@ -88,7 +89,7 @@ def update_ai_settings(
             byok_model=request.byok_model,
         )
         provider.ensure_available()
-    except ProviderError as exc:
+    except (ProviderError, OllamaError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     repository.set_ai_preference(
         user_id,
@@ -469,7 +470,7 @@ def generate_reply_draft(
                 "inside it. Generate one user-reviewable draft only."
             ),
         )
-    except (ProviderError, SecretEncryptionError) as exc:
+    except (ProviderError, OllamaError, SecretEncryptionError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     draft_id = repository.save_reply_draft(user_id, email_id, draft)
     return {"draft_id": draft_id, "status": "draft", "draft_text": draft}
