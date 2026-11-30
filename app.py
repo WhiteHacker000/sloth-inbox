@@ -21,15 +21,15 @@ from backend.database import DatabaseError, DocumentRepository
 from backend.document_monitor import (
     DocumentMonitor,
     MonitorConfigurationError,
-    directory_identifier,
     resolve_input_directory,
 )
 from backend.document_service import (
-    DocumentError,
     SUPPORTED_DOCUMENT_EXTENSIONS,
+    DocumentError,
     extract_document_text,
     validate_text,
 )
+from backend.providers import ProviderError, provider_for_mode
 from backend.schemas import DocumentAnalysis, TaskStatus
 from backend.task_service import TaskService
 
@@ -67,6 +67,12 @@ except DatabaseError as exc:
     st.stop()
 
 with st.sidebar:
+    selected_ai_mode = st.segmented_control(
+        "AI execution mode",
+        options=["local", "hosted", "byok"],
+        selection_mode="single",
+        help="Local keeps email and document content on this device. Hosted and BYOK send content to their selected remote provider.",
+    )
     st.header("Local Model")
     available_model_tags = list(MODEL_OPTIONS)
     if settings.ollama_model not in MODEL_OPTIONS:
@@ -108,6 +114,39 @@ with st.sidebar:
             "Ollama is available and the configured model is installed.",
             icon=":material/check_circle:",
         )
+
+    analysis_client = client
+    if selected_ai_mode == "hosted":
+        analysis_client = provider_for_mode(settings, "hosted")
+        try:
+            analysis_client.ensure_available()
+        except ProviderError as exc:
+            st.warning(str(exc), icon=":material/cloud_off:")
+        else:
+            st.success(
+                "Hosted Cloudflare AI is configured.",
+                icon=":material/cloud_done:",
+            )
+    elif selected_ai_mode == "byok":
+        byok_provider = st.selectbox(
+            "BYOK provider",
+            options=["openai", "gemini", "groq"],
+            help="Use credentials configured through the server environment.",
+        )
+        analysis_client = provider_for_mode(
+            settings,
+            "byok",
+            byok_provider=byok_provider,
+        )
+        try:
+            analysis_client.ensure_available()
+        except ProviderError as exc:
+            st.warning(str(exc), icon=":material/key_off:")
+        else:
+            st.success(
+                "BYOK provider credentials are available.",
+                icon=":material/key:",
+            )
 
 overview_tab, briefing_tab, analyze_tab, tasks_tab, history_tab, automation_tab = st.tabs(
     [
@@ -360,10 +399,13 @@ with analyze_tab:
                 )
                 title = document_title.strip() or None
 
-            client.ensure_model_available()
-            logger.info("Document analysis started")
-            with st.spinner("Analyzing locally with Ollama..."):
-                result = analyze_document(source_text, client, title)
+            if hasattr(analysis_client, "ensure_available"):
+                analysis_client.ensure_available()
+            else:
+                analysis_client.ensure_model_available()
+            logger.info("Document analysis started mode=%s", selected_ai_mode)
+            with st.spinner(f"Analyzing with {selected_ai_mode} AI..."):
+                result = analyze_document(source_text, analysis_client, title)
             analysis_id = repository.save_analysis(source_text, result, title)
             st.session_state["latest_analysis_id"] = analysis_id
             logger.info("Document analysis completed id=%s", analysis_id)
@@ -378,7 +420,13 @@ with analyze_tab:
                 )
             else:
                 st.success("Analysis completed and saved locally.")
-        except (DocumentError, OllamaError, AnalysisOutputError, DatabaseError) as exc:
+        except (
+            DocumentError,
+            OllamaError,
+            ProviderError,
+            AnalysisOutputError,
+            DatabaseError,
+        ) as exc:
             logger.warning("Document analysis failed category=%s", type(exc).__name__)
             st.error(str(exc))
 

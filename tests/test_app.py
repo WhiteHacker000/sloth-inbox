@@ -1,7 +1,7 @@
 import json
+from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
-from typing import Callable
 
 import pytest
 from docx import Document

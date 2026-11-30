@@ -1,13 +1,15 @@
+import json
 import logging
 import sqlite3
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Iterator
 
 from pydantic import ValidationError
 
+from backend.gmail import GMAIL_READONLY_SCOPE
 from backend.schemas import DocumentAnalysis, TaskStatus
 
 logger = logging.getLogger(__name__)
@@ -136,6 +138,115 @@ class DocumentRepository:
                     );
                     """
                 )
+                for table in ("analyses", "tasks"):
+                    columns = {
+                        row["name"]
+                        for row in connection.execute(
+                            f"PRAGMA table_info({table})"
+                        ).fetchall()
+                    }
+                    if "user_id" not in columns:
+                        connection.execute(
+                            f"ALTER TABLE {table} "
+                            "ADD COLUMN user_id TEXT NOT NULL DEFAULT 'local'"
+                        )
+                connection.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS ai_preferences (
+                        user_id TEXT PRIMARY KEY,
+                        mode TEXT NOT NULL CHECK (mode IN ('local','hosted','byok')),
+                        byok_provider TEXT,
+                        byok_model TEXT,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS provider_configs (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        encrypted_credentials TEXT NOT NULL,
+                        model TEXT,
+                        enabled INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS gmail_accounts (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        google_account_email TEXT,
+                        encrypted_refresh_token TEXT NOT NULL,
+                        scopes TEXT NOT NULL,
+                        connected_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK (status IN ('connected','revoked','error')),
+                        UNIQUE(user_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS emails (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        gmail_message_id TEXT NOT NULL,
+                        gmail_thread_id TEXT,
+                        subject TEXT,
+                        sender TEXT,
+                        received_at TEXT,
+                        body TEXT NOT NULL,
+                        label_ids TEXT,
+                        analysis_json TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        UNIQUE(user_id, gmail_message_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS email_analyses (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        email_id TEXT NOT NULL REFERENCES emails(id) ON DELETE CASCADE,
+                        analysis_json TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        model TEXT,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS sync_state (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        gmail_account_id TEXT NOT NULL,
+                        history_id TEXT,
+                        page_token TEXT,
+                        last_sync_at TEXT,
+                        status TEXT NOT NULL,
+                        error_category TEXT,
+                        updated_at TEXT NOT NULL,
+                        UNIQUE(user_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS hosted_usage (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        model TEXT,
+                        input_units INTEGER,
+                        output_units INTEGER,
+                        estimated_cost REAL,
+                        latency_ms INTEGER,
+                        success INTEGER NOT NULL,
+                        error_category TEXT,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS reply_drafts (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        email_id TEXT NOT NULL REFERENCES emails(id) ON DELETE CASCADE,
+                        draft_text TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK (status IN ('draft','approved','rejected')),
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_analyses_user_created
+                        ON analyses(user_id, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_tasks_user_status
+                        ON tasks(user_id, status);
+                    CREATE INDEX IF NOT EXISTS idx_emails_user_received
+                        ON emails(user_id, received_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_usage_user_created
+                        ON hosted_usage(user_id, created_at DESC);
+                    """
+                )
         except DatabaseError:
             raise
 
@@ -144,6 +255,7 @@ class DocumentRepository:
         source_text: str,
         analysis: DocumentAnalysis,
         title: str | None = None,
+        user_id: str = "local",
     ) -> str:
         analysis_id = str(uuid.uuid4())
         now = datetime.now(UTC).isoformat()
@@ -152,8 +264,10 @@ class DocumentRepository:
             with self._connection() as connection:
                 connection.execute(
                     """
-                    INSERT INTO analyses (id, title, source_text, analysis_json, created_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO analyses (
+                        id, title, source_text, analysis_json, created_at, user_id
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
                         analysis_id,
@@ -161,6 +275,7 @@ class DocumentRepository:
                         source_text,
                         analysis.model_dump_json(),
                         now,
+                        user_id,
                     ),
                 )
                 for task in analysis.tasks:
@@ -169,8 +284,8 @@ class DocumentRepository:
                         INSERT INTO tasks (
                             id, source_document_id, description, owner, deadline_text,
                             priority, status, evidence, extracted_json, created_at,
-                            updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            updated_at, user_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             str(uuid.uuid4()),
@@ -184,6 +299,7 @@ class DocumentRepository:
                             task.model_dump_json(),
                             now,
                             now,
+                            user_id,
                         ),
                     )
         except DatabaseError:
@@ -193,48 +309,83 @@ class DocumentRepository:
         logger.info("Saved document analysis id=%s", analysis_id)
         return analysis_id
 
-    def list_analyses(self, limit: int = 100) -> list[dict[str, object]]:
+    def list_analyses(
+        self,
+        limit: int = 100,
+        user_id: str | None = None,
+    ) -> list[dict[str, object]]:
         if limit <= 0:
             raise ValueError("Analysis limit must be a positive integer.")
         try:
             with self._connection() as connection:
-                rows = connection.execute(
-                    """
-                    SELECT a.id, a.title, a.created_at,
-                           json_extract(a.analysis_json, '$.summary') AS summary,
-                           (SELECT COUNT(*) FROM tasks t
-                            WHERE t.source_document_id = a.id) AS task_count
-                    FROM analyses a
-                    ORDER BY a.created_at DESC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
+                if user_id is None:
+                    rows = connection.execute(
+                        """
+                        SELECT a.id, a.title, a.created_at,
+                               json_extract(a.analysis_json, '$.summary') AS summary,
+                               (SELECT COUNT(*) FROM tasks t
+                                WHERE t.source_document_id = a.id) AS task_count
+                        FROM analyses a
+                        ORDER BY a.created_at DESC
+                        LIMIT ?
+                        """,
+                        (limit,),
+                    ).fetchall()
+                else:
+                    rows = connection.execute(
+                        """
+                        SELECT a.id, a.title, a.created_at,
+                               json_extract(a.analysis_json, '$.summary') AS summary,
+                               (SELECT COUNT(*) FROM tasks t
+                                WHERE t.source_document_id = a.id) AS task_count
+                        FROM analyses a
+                        WHERE a.user_id = ?
+                        ORDER BY a.created_at DESC
+                        LIMIT ?
+                        """,
+                        (user_id, limit),
+                    ).fetchall()
         except DatabaseError:
             raise
         except sqlite3.Error as exc:
             raise DatabaseError("Could not list saved analyses.") from exc
         return [dict(row) for row in rows]
 
-    def analysis_count(self) -> int:
+    def analysis_count(self, user_id: str | None = None) -> int:
         try:
             with self._connection() as connection:
-                row = connection.execute(
-                    "SELECT COUNT(*) AS total FROM analyses"
-                ).fetchone()
+                if user_id is None:
+                    row = connection.execute(
+                        "SELECT COUNT(*) AS total FROM analyses"
+                    ).fetchone()
+                else:
+                    row = connection.execute(
+                        "SELECT COUNT(*) AS total FROM analyses WHERE user_id = ?",
+                        (user_id,),
+                    ).fetchone()
         except DatabaseError:
             raise
         except sqlite3.Error as exc:
             raise DatabaseError("Could not count saved analyses.") from exc
         return row["total"]
 
-    def get_analysis(self, analysis_id: str) -> dict[str, object]:
+    def get_analysis(
+        self,
+        analysis_id: str,
+        user_id: str | None = None,
+    ) -> dict[str, object]:
         try:
             with self._connection() as connection:
-                row = connection.execute(
-                    "SELECT * FROM analyses WHERE id = ?",
-                    (analysis_id,),
-                ).fetchone()
+                if user_id is None:
+                    row = connection.execute(
+                        "SELECT * FROM analyses WHERE id = ?",
+                        (analysis_id,),
+                    ).fetchone()
+                else:
+                    row = connection.execute(
+                        "SELECT * FROM analyses WHERE id = ? AND user_id = ?",
+                        (analysis_id, user_id),
+                    ).fetchone()
         except DatabaseError:
             raise
         except sqlite3.Error as exc:
@@ -256,6 +407,7 @@ class DocumentRepository:
     def list_tasks(
         self,
         status: TaskStatus | None = None,
+        user_id: str | None = None,
     ) -> list[dict[str, object]]:
         if status is not None and status not in {
             "pending",
@@ -268,10 +420,16 @@ class DocumentRepository:
             FROM tasks t
             JOIN analyses a ON a.id = t.source_document_id
         """
-        parameters: tuple[str, ...] = ()
+        conditions: list[str] = []
+        parameters: tuple[object, ...] = ()
         if status is not None:
-            query += " WHERE t.status = ?"
-            parameters = (status,)
+            conditions.append("t.status = ?")
+            parameters += (status,)
+        if user_id is not None:
+            conditions.append("t.user_id = ?")
+            parameters += (user_id,)
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
         query += " ORDER BY t.created_at DESC, t.id"
         try:
             with self._connection() as connection:
@@ -282,36 +440,64 @@ class DocumentRepository:
             raise DatabaseError("Could not list tasks.") from exc
         return [dict(row) for row in rows]
 
-    def list_tasks_for_analysis(self, analysis_id: str) -> list[dict[str, object]]:
+    def list_tasks_for_analysis(
+        self,
+        analysis_id: str,
+        user_id: str | None = None,
+    ) -> list[dict[str, object]]:
         try:
             with self._connection() as connection:
-                rows = connection.execute(
-                    """
-                    SELECT * FROM tasks
-                    WHERE source_document_id = ?
-                    ORDER BY created_at, id
-                    """,
-                    (analysis_id,),
-                ).fetchall()
+                if user_id is None:
+                    rows = connection.execute(
+                        """
+                        SELECT * FROM tasks
+                        WHERE source_document_id = ?
+                        ORDER BY created_at, id
+                        """,
+                        (analysis_id,),
+                    ).fetchall()
+                else:
+                    rows = connection.execute(
+                        """
+                        SELECT * FROM tasks
+                        WHERE source_document_id = ? AND user_id = ?
+                        ORDER BY created_at, id
+                        """,
+                        (analysis_id, user_id),
+                    ).fetchall()
         except DatabaseError:
             raise
         except sqlite3.Error as exc:
             raise DatabaseError("Could not retrieve tasks for the analysis.") from exc
         return [dict(row) for row in rows]
 
-    def set_task_status(self, task_id: str, status: TaskStatus) -> None:
+    def set_task_status(
+        self,
+        task_id: str,
+        status: TaskStatus,
+        user_id: str | None = None,
+    ) -> None:
         if status not in {"pending", "in_progress", "completed"}:
             raise ValueError("Invalid task status.")
         now = datetime.now(UTC).isoformat()
         try:
             with self._connection() as connection:
-                result = connection.execute(
-                    """
-                    UPDATE tasks SET status = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (status, now, task_id),
-                )
+                if user_id is None:
+                    result = connection.execute(
+                        """
+                        UPDATE tasks SET status = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (status, now, task_id),
+                    )
+                else:
+                    result = connection.execute(
+                        """
+                        UPDATE tasks SET status = ?, updated_at = ?
+                        WHERE id = ? AND user_id = ?
+                        """,
+                        (status, now, task_id, user_id),
+                    )
                 if result.rowcount == 0:
                     raise TaskNotFoundError("The requested task was not found.")
         except TaskNotFoundError:
@@ -321,12 +507,21 @@ class DocumentRepository:
         except sqlite3.Error as exc:
             raise DatabaseError("Could not update the task.") from exc
 
-    def task_counts(self) -> dict[str, int]:
+    def task_counts(self, user_id: str | None = None) -> dict[str, int]:
         try:
             with self._connection() as connection:
-                rows = connection.execute(
-                    "SELECT status, COUNT(*) AS total FROM tasks GROUP BY status"
-                ).fetchall()
+                if user_id is None:
+                    rows = connection.execute(
+                        "SELECT status, COUNT(*) AS total FROM tasks GROUP BY status"
+                    ).fetchall()
+                else:
+                    rows = connection.execute(
+                        """
+                        SELECT status, COUNT(*) AS total FROM tasks
+                        WHERE user_id = ? GROUP BY status
+                        """,
+                        (user_id,),
+                    ).fetchall()
         except DatabaseError:
             raise
         except sqlite3.Error as exc:
@@ -902,49 +1097,98 @@ class DocumentRepository:
         since: datetime,
         today: datetime,
         limit: int = 20,
+        user_id: str | None = None,
     ) -> dict[str, object]:
         try:
             with self._connection() as connection:
-                counts_rows = connection.execute(
-                    """
-                    SELECT status, COUNT(*) AS total FROM tasks GROUP BY status
-                    """
-                ).fetchall()
-                tasks = connection.execute(
-                    """
-                    SELECT t.*, a.title AS source_title
-                    FROM tasks t
-                    JOIN analyses a ON a.id = t.source_document_id
-                    ORDER BY t.created_at DESC
-                    """
-                ).fetchall()
-                analyses = connection.execute(
-                    """
-                    SELECT id, title, created_at, analysis_json
-                    FROM analyses
-                    WHERE created_at >= ?
-                    ORDER BY created_at DESC
-                    LIMIT ?
-                    """,
-                    (since.isoformat(), limit),
-                ).fetchall()
-                totals = connection.execute(
-                    """
-                    SELECT
-                        (SELECT COUNT(*) FROM analyses) AS analyses,
-                        (SELECT COUNT(*) FROM tasks) AS tasks,
-                        (SELECT COUNT(*) FROM processing_runs
-                         WHERE outcome = 'succeeded') AS successful_runs,
-                        (SELECT COUNT(*) FROM processing_runs
-                         WHERE outcome = 'failed') AS failed_runs,
-                        (SELECT COUNT(*) FROM analyses
-                         WHERE created_at >= ?) AS analyses_today,
-                        (SELECT COUNT(*) FROM processing_runs
-                         WHERE started_at >= ?) AS runs_today
-                    """
-                    ,
-                    (today.isoformat(), today.isoformat()),
-                ).fetchone()
+                if user_id is None:
+                    counts_rows = connection.execute(
+                        "SELECT status, COUNT(*) AS total FROM tasks GROUP BY status"
+                    ).fetchall()
+                    tasks = connection.execute(
+                        """
+                        SELECT t.*, a.title AS source_title
+                        FROM tasks t
+                        JOIN analyses a ON a.id = t.source_document_id
+                        ORDER BY t.created_at DESC
+                        """
+                    ).fetchall()
+                    analyses = connection.execute(
+                        """
+                        SELECT id, title, created_at, analysis_json
+                        FROM analyses
+                        WHERE created_at >= ?
+                        ORDER BY created_at DESC
+                        LIMIT ?
+                        """,
+                        (since.isoformat(), limit),
+                    ).fetchall()
+                    totals = connection.execute(
+                        """
+                        SELECT
+                            (SELECT COUNT(*) FROM analyses) AS analyses,
+                            (SELECT COUNT(*) FROM tasks) AS tasks,
+                            (SELECT COUNT(*) FROM processing_runs
+                             WHERE outcome = 'succeeded') AS successful_runs,
+                            (SELECT COUNT(*) FROM processing_runs
+                             WHERE outcome = 'failed') AS failed_runs,
+                            (SELECT COUNT(*) FROM analyses
+                             WHERE created_at >= ?) AS analyses_today,
+                            (SELECT COUNT(*) FROM processing_runs
+                             WHERE started_at >= ?) AS runs_today
+                        """,
+                        (today.isoformat(), today.isoformat()),
+                    ).fetchone()
+                else:
+                    counts_rows = connection.execute(
+                        """
+                        SELECT status, COUNT(*) AS total FROM tasks
+                        WHERE user_id = ? GROUP BY status
+                        """,
+                        (user_id,),
+                    ).fetchall()
+                    tasks = connection.execute(
+                        """
+                        SELECT t.*, a.title AS source_title
+                        FROM tasks t
+                        JOIN analyses a ON a.id = t.source_document_id
+                        WHERE t.user_id = ? AND a.user_id = ?
+                        ORDER BY t.created_at DESC
+                        """,
+                        (user_id, user_id),
+                    ).fetchall()
+                    analyses = connection.execute(
+                        """
+                        SELECT id, title, created_at, analysis_json
+                        FROM analyses
+                        WHERE user_id = ? AND created_at >= ?
+                        ORDER BY created_at DESC
+                        LIMIT ?
+                        """,
+                        (user_id, since.isoformat(), limit),
+                    ).fetchall()
+                    totals = connection.execute(
+                        """
+                        SELECT
+                            (SELECT COUNT(*) FROM analyses WHERE user_id = ?) AS analyses,
+                            (SELECT COUNT(*) FROM tasks WHERE user_id = ?) AS tasks,
+                            (SELECT COUNT(*) FROM processing_runs
+                             WHERE outcome = 'succeeded') AS successful_runs,
+                            (SELECT COUNT(*) FROM processing_runs
+                             WHERE outcome = 'failed') AS failed_runs,
+                            (SELECT COUNT(*) FROM analyses
+                             WHERE user_id = ? AND created_at >= ?) AS analyses_today,
+                            (SELECT COUNT(*) FROM processing_runs
+                             WHERE started_at >= ?) AS runs_today
+                        """,
+                        (
+                            user_id,
+                            user_id,
+                            user_id,
+                            today.isoformat(),
+                            today.isoformat(),
+                        ),
+                    ).fetchone()
         except DatabaseError:
             raise
         except sqlite3.Error as exc:
@@ -957,3 +1201,409 @@ class DocumentRepository:
             "recent_analyses": [dict(row) for row in analyses],
             "totals": dict(totals),
         }
+
+    def set_ai_preference(
+        self,
+        user_id: str,
+        mode: str,
+        *,
+        byok_provider: str | None = None,
+        byok_model: str | None = None,
+    ) -> None:
+        if mode not in {"local", "hosted", "byok"}:
+            raise ValueError("Invalid AI mode.")
+        now = datetime.now(UTC).isoformat()
+        try:
+            with self._connection() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO ai_preferences (
+                        user_id, mode, byok_provider, byok_model, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        mode = excluded.mode,
+                        byok_provider = excluded.byok_provider,
+                        byok_model = excluded.byok_model,
+                        updated_at = excluded.updated_at
+                    """,
+                    (user_id, mode, byok_provider, byok_model, now),
+                )
+        except sqlite3.Error as exc:
+            raise DatabaseError("Could not save the AI preference.") from exc
+
+    def get_ai_preference(self, user_id: str) -> dict[str, object] | None:
+        try:
+            with self._connection() as connection:
+                row = connection.execute(
+                    "SELECT * FROM ai_preferences WHERE user_id = ?",
+                    (user_id,),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            raise DatabaseError("Could not read the AI preference.") from exc
+        return dict(row) if row is not None else None
+
+    def save_gmail_account(
+        self,
+        user_id: str,
+        encrypted_refresh_token: str,
+        *,
+        google_account_email: str | None = None,
+        scopes: str = GMAIL_READONLY_SCOPE,
+        status: str = "connected",
+    ) -> str:
+        account_id = str(uuid.uuid4())
+        now = datetime.now(UTC).isoformat()
+        try:
+            with self._connection() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO gmail_accounts (
+                        id, user_id, google_account_email, encrypted_refresh_token,
+                        scopes, connected_at, updated_at, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        google_account_email = excluded.google_account_email,
+                        encrypted_refresh_token = excluded.encrypted_refresh_token,
+                        scopes = excluded.scopes,
+                        updated_at = excluded.updated_at,
+                        status = excluded.status
+                    """,
+                    (
+                        account_id,
+                        user_id,
+                        google_account_email,
+                        encrypted_refresh_token,
+                        scopes,
+                        now,
+                        now,
+                        status,
+                    ),
+                )
+        except sqlite3.Error as exc:
+            raise DatabaseError("Could not save the Gmail account.") from exc
+        row = self.get_gmail_account(user_id)
+        return str(row["id"]) if row is not None else account_id
+
+    def get_gmail_account(self, user_id: str) -> dict[str, object] | None:
+        try:
+            with self._connection() as connection:
+                row = connection.execute(
+                    "SELECT * FROM gmail_accounts WHERE user_id = ?",
+                    (user_id,),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            raise DatabaseError("Could not read the Gmail account.") from exc
+        return dict(row) if row is not None else None
+
+    def disconnect_gmail(self, user_id: str) -> None:
+        now = datetime.now(UTC).isoformat()
+        try:
+            with self._connection() as connection:
+                connection.execute(
+                    """
+                    UPDATE gmail_accounts
+                    SET status = 'revoked', updated_at = ?
+                    WHERE user_id = ?
+                    """,
+                    (now, user_id),
+                )
+        except sqlite3.Error as exc:
+            raise DatabaseError("Could not disconnect Gmail.") from exc
+
+    def save_email(
+        self,
+        user_id: str,
+        normalized: dict[str, object],
+    ) -> str:
+        email_id = str(uuid.uuid4())
+        now = datetime.now(UTC).isoformat()
+        try:
+            with self._connection() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO emails (
+                        id, user_id, gmail_message_id, gmail_thread_id, subject,
+                        sender, received_at, body, label_ids, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id, gmail_message_id) DO UPDATE SET
+                        subject = excluded.subject,
+                        sender = excluded.sender,
+                        received_at = excluded.received_at,
+                        body = excluded.body,
+                        label_ids = excluded.label_ids,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        email_id,
+                        user_id,
+                        normalized["gmail_message_id"],
+                        normalized.get("gmail_thread_id"),
+                        normalized.get("subject"),
+                        normalized.get("sender"),
+                        normalized.get("received_at"),
+                        normalized["body"],
+                        json.dumps(normalized.get("label_ids", [])),
+                        now,
+                        now,
+                    ),
+                )
+                row = connection.execute(
+                    """
+                    SELECT id FROM emails
+                    WHERE user_id = ? AND gmail_message_id = ?
+                    """,
+                    (user_id, normalized["gmail_message_id"]),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            raise DatabaseError("Could not save the Gmail message.") from exc
+        return str(row["id"])
+
+    def save_email_analysis(
+        self,
+        user_id: str,
+        email_id: str,
+        analysis: dict[str, object],
+        *,
+        provider: str,
+        model: str | None,
+    ) -> str:
+        analysis_id = str(uuid.uuid4())
+        now = datetime.now(UTC).isoformat()
+        try:
+            with self._connection() as connection:
+                row = connection.execute(
+                    "SELECT id FROM emails WHERE id = ? AND user_id = ?",
+                    (email_id, user_id),
+                ).fetchone()
+                if row is None:
+                    raise AnalysisNotFoundError("The requested email was not found.")
+                connection.execute(
+                    """
+                    INSERT INTO email_analyses (
+                        id, user_id, email_id, analysis_json, provider, model, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        analysis_id,
+                        user_id,
+                        email_id,
+                        json.dumps(analysis),
+                        provider,
+                        model,
+                        now,
+                    ),
+                )
+                connection.execute(
+                    "UPDATE emails SET analysis_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(analysis), now, email_id),
+                )
+        except AnalysisNotFoundError:
+            raise
+        except sqlite3.Error as exc:
+            raise DatabaseError("Could not save the email analysis.") from exc
+        return analysis_id
+
+    def record_hosted_usage(
+        self,
+        user_id: str,
+        *,
+        model: str | None,
+        input_units: int | None,
+        output_units: int | None,
+        estimated_cost: float | None,
+        latency_ms: int,
+        success: bool,
+        error_category: str | None = None,
+    ) -> None:
+        now = datetime.now(UTC).isoformat()
+        try:
+            with self._connection() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO hosted_usage (
+                        id, user_id, provider, model, input_units, output_units,
+                        estimated_cost, latency_ms, success, error_category, created_at
+                    ) VALUES (?, ?, 'cloudflare', ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid.uuid4()),
+                        user_id,
+                        model,
+                        input_units,
+                        output_units,
+                        estimated_cost,
+                        latency_ms,
+                        1 if success else 0,
+                        error_category,
+                        now,
+                    ),
+                )
+        except sqlite3.Error as exc:
+            raise DatabaseError("Could not record hosted usage.") from exc
+
+    def hosted_usage_summary(self, user_id: str) -> dict[str, int]:
+        now = datetime.now(UTC)
+        day_start = datetime(now.year, now.month, now.day, tzinfo=UTC).isoformat()
+        month_start = datetime(now.year, now.month, 1, tzinfo=UTC).isoformat()
+        try:
+            with self._connection() as connection:
+                day = connection.execute(
+                    """
+                    SELECT COUNT(*) AS total FROM hosted_usage
+                    WHERE user_id = ? AND created_at >= ?
+                    """,
+                    (user_id, day_start),
+                ).fetchone()
+                month = connection.execute(
+                    """
+                    SELECT COUNT(*) AS total FROM hosted_usage
+                    WHERE user_id = ? AND created_at >= ?
+                    """,
+                    (user_id, month_start),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            raise DatabaseError("Could not read hosted usage.") from exc
+        return {"daily": day["total"], "monthly": month["total"]}
+
+    def update_sync_state(
+        self,
+        user_id: str,
+        gmail_account_id: str,
+        *,
+        status: str,
+        history_id: str | None = None,
+        page_token: str | None = None,
+        error_category: str | None = None,
+    ) -> None:
+        now = datetime.now(UTC).isoformat()
+        if status not in {"idle", "syncing", "succeeded", "failed"}:
+            raise ValueError("Invalid Gmail synchronization status.")
+        try:
+            with self._connection() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO sync_state (
+                        id, user_id, gmail_account_id, history_id, page_token,
+                        last_sync_at, status, error_category, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        gmail_account_id = excluded.gmail_account_id,
+                        history_id = COALESCE(excluded.history_id, sync_state.history_id),
+                        page_token = excluded.page_token,
+                        last_sync_at = CASE WHEN excluded.status = 'succeeded'
+                            THEN excluded.last_sync_at ELSE sync_state.last_sync_at END,
+                        status = excluded.status,
+                        error_category = excluded.error_category,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        str(uuid.uuid4()),
+                        user_id,
+                        gmail_account_id,
+                        history_id,
+                        page_token,
+                        now,
+                        status,
+                        error_category,
+                        now,
+                    ),
+                )
+        except sqlite3.Error as exc:
+            raise DatabaseError("Could not update Gmail synchronization state.") from exc
+
+    def save_reply_draft(
+        self,
+        user_id: str,
+        email_id: str,
+        draft_text: str,
+    ) -> str:
+        draft_id = str(uuid.uuid4())
+        now = datetime.now(UTC).isoformat()
+        try:
+            with self._connection() as connection:
+                row = connection.execute(
+                    "SELECT id FROM emails WHERE id = ? AND user_id = ?",
+                    (email_id, user_id),
+                ).fetchone()
+                if row is None:
+                    raise AnalysisNotFoundError("The requested email was not found.")
+                connection.execute(
+                    """
+                    INSERT INTO reply_drafts (
+                        id, user_id, email_id, draft_text, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'draft', ?, ?)
+                    """,
+                    (draft_id, user_id, email_id, draft_text, now, now),
+                )
+        except AnalysisNotFoundError:
+            raise
+        except sqlite3.Error as exc:
+            raise DatabaseError("Could not save the reply draft.") from exc
+        return draft_id
+
+    def get_email(self, user_id: str, email_id: str) -> dict[str, object] | None:
+        try:
+            with self._connection() as connection:
+                row = connection.execute(
+                    "SELECT * FROM emails WHERE id = ? AND user_id = ?",
+                    (email_id, user_id),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            raise DatabaseError("Could not read the email.") from exc
+        return dict(row) if row is not None else None
+
+    def list_emails(
+        self,
+        user_id: str,
+        *,
+        limit: int = 100,
+    ) -> list[dict[str, object]]:
+        if limit <= 0:
+            raise ValueError("Email limit must be a positive integer.")
+        try:
+            with self._connection() as connection:
+                rows = connection.execute(
+                    """
+                    SELECT id, gmail_message_id, subject, sender, received_at,
+                           analysis_json, created_at, updated_at
+                    FROM emails
+                    WHERE user_id = ?
+                    ORDER BY COALESCE(received_at, created_at) DESC
+                    LIMIT ?
+                    """,
+                    (user_id, limit),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            raise DatabaseError("Could not list emails.") from exc
+        return [dict(row) for row in rows]
+
+    def set_reply_draft_status(
+        self,
+        user_id: str,
+        draft_id: str,
+        status: str,
+    ) -> dict[str, object]:
+        if status not in {"approved", "rejected"}:
+            raise ValueError("Reply draft status must be approved or rejected.")
+        now = datetime.now(UTC).isoformat()
+        try:
+            with self._connection() as connection:
+                result = connection.execute(
+                    """
+                    UPDATE reply_drafts
+                    SET status = ?, updated_at = ?
+                    WHERE id = ? AND user_id = ?
+                    """,
+                    (status, now, draft_id, user_id),
+                )
+                if result.rowcount == 0:
+                    raise AnalysisNotFoundError("The reply draft was not found.")
+                row = connection.execute(
+                    "SELECT * FROM reply_drafts WHERE id = ? AND user_id = ?",
+                    (draft_id, user_id),
+                ).fetchone()
+        except AnalysisNotFoundError:
+            raise
+        except sqlite3.Error as exc:
+            raise DatabaseError("Could not update the reply draft.") from exc
+        return dict(row)

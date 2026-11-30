@@ -7,7 +7,6 @@ import pytest
 from backend.analyzer import should_review_empty_extraction
 from backend.schemas import DocumentAnalysis
 
-
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
 GROUND_TRUTH_PATH = FIXTURE_DIR / "cn_project_doc_ground_truth.json"
 ARCHIVED_OUTPUT_PATH = FIXTURE_DIR / "cn_project_doc_archived_output.json"

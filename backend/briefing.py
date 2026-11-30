@@ -67,12 +67,17 @@ def build_daily_briefing(
     today: date | None = None,
     now: datetime | None = None,
     recent_days: int = 7,
+    user_id: str | None = None,
 ) -> dict[str, object]:
     current_time = now or datetime.now(UTC)
     current_date = today or current_time.date()
     start_of_today = datetime.combine(current_date, time.min, tzinfo=UTC)
     recent_since = start_of_today - timedelta(days=recent_days)
-    data = repository.get_briefing_data(recent_since, start_of_today)
+    data = repository.get_briefing_data(
+        recent_since,
+        start_of_today,
+        user_id=user_id,
+    )
 
     tasks = data["tasks"]
     if not isinstance(tasks, list):

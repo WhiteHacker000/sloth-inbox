@@ -12,7 +12,6 @@ from backend.analyzer import (
 )
 from backend.schemas import DocumentAnalysis
 
-
 VALID_RESPONSE = (
     '{"summary":"Report is due tomorrow.",'
     '"tasks":[{"description":"Submit the final report",'

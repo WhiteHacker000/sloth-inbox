@@ -25,9 +25,18 @@ class OllamaResponseError(OllamaError):
 
 
 class OllamaClient:
+    name = "ollama"
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.base_url = settings.ollama_base_url.rstrip("/")
+
+    @property
+    def model(self) -> str:
+        return self.settings.ollama_model
+
+    def ensure_available(self) -> None:
+        self.ensure_model_available()
 
     def installed_models(self) -> set[str]:
         try:

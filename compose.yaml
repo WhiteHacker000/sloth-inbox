@@ -1,0 +1,81 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-120}
+      MAX_DOCUMENT_SIZE_MB: ${MAX_DOCUMENT_SIZE_MB:-5}
+      DATABASE_PATH: /app/data/sloth_ai.db
+      DOCUMENT_INPUT_DIR: ${DOCUMENT_INPUT_DIR:-}
+      DOCUMENT_POLL_INTERVAL_SECONDS: ${DOCUMENT_POLL_INTERVAL_SECONDS:-30}
+      DOCUMENT_STABILITY_SECONDS: ${DOCUMENT_STABILITY_SECONDS:-2}
+      DOCUMENT_RECURSIVE: ${DOCUMENT_RECURSIVE:-false}
+      DOCUMENT_MAX_ATTEMPTS: ${DOCUMENT_MAX_ATTEMPTS:-3}
+    ports:
+      - "127.0.0.1:${SLOTH_AI_PORT:-8501}:8501"
+    volumes:
+      - sloth-data:/app/data
+
+  api:
+    build: .
+    restart: unless-stopped
+    command:
+      [
+        "uvicorn",
+        "api:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--proxy-headers",
+      ]
+    environment:
+      DATABASE_PATH: /app/data/sloth_ai.db
+      AI_MODE: ${AI_MODE:-local}
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-120}
+      CF_ACCOUNT_ID: ${CF_ACCOUNT_ID:-}
+      CF_API_TOKEN: ${CF_API_TOKEN:-}
+      CF_WORKERS_AI_MODEL: ${CF_WORKERS_AI_MODEL:-@cf/meta/llama-3.1-8b-instruct}
+      CF_AI_TIMEOUT_SECONDS: ${CF_AI_TIMEOUT_SECONDS:-60}
+      CF_AI_MAX_RETRIES: ${CF_AI_MAX_RETRIES:-2}
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_JWT_AUDIENCE: ${SUPABASE_JWT_AUDIENCE:-authenticated}
+      SUPABASE_JWT_ISSUER: ${SUPABASE_JWT_ISSUER:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-http://localhost:8000/v1/gmail/callback}
+      SLOTH_ENCRYPTION_KEY: ${SLOTH_ENCRYPTION_KEY:-}
+      HOSTED_DAILY_REQUEST_LIMIT: ${HOSTED_DAILY_REQUEST_LIMIT:-100}
+      HOSTED_MONTHLY_REQUEST_LIMIT: ${HOSTED_MONTHLY_REQUEST_LIMIT:-2000}
+      HOSTED_MAX_EMAIL_CHARS: ${HOSTED_MAX_EMAIL_CHARS:-50000}
+      HOSTED_MAX_BATCH_SIZE: ${HOSTED_MAX_BATCH_SIZE:-25}
+    depends_on:
+      ollama:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${SLOTH_API_PORT:-8000}:8000"
+    volumes:
+      - sloth-data:/app/data
+
+volumes:
+  ollama-data:
+  sloth-data:

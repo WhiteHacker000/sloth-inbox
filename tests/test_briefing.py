@@ -1,7 +1,11 @@
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from backend.briefing import build_daily_briefing, classify_deadline, parse_explicit_deadline
+from backend.briefing import (
+    build_daily_briefing,
+    classify_deadline,
+    parse_explicit_deadline,
+)
 from backend.database import DocumentRepository
 from backend.schemas import DocumentAnalysis
 

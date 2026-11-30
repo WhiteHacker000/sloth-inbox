@@ -12,7 +12,6 @@ from backend.config import Settings
 from backend.database import DocumentRepository
 from backend.document_monitor import DocumentMonitor, DocumentWorker
 
-
 ANALYSIS_RESPONSE = json.dumps(
     {
         "summary": "Prepare the launch.",
