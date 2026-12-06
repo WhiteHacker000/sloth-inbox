@@ -14,6 +14,7 @@ from backend.ai import (
 from backend.analyzer import (
     AnalysisOutputError,
     analyze_document,
+    should_review_empty_extraction,
 )
 from backend.briefing import build_daily_briefing
 from backend.config import ConfigurationError, Settings
@@ -26,7 +27,8 @@ from backend.document_monitor import (
 from backend.document_service import (
     SUPPORTED_DOCUMENT_EXTENSIONS,
     DocumentError,
-    extract_document_text,
+    ExtractionReport,
+    extract_document_with_report,
     validate_text,
 )
 from backend.providers import ProviderError, provider_for_mode
@@ -89,9 +91,7 @@ with st.sidebar:
         help="Choose the local model used for document analysis.",
     )
     client = OllamaClient(replace(settings, ollama_model=selected_model))
-    st.caption(
-        "The automatic folder worker uses OLLAMA_MODEL from the environment."
-    )
+    st.caption("The automatic folder worker uses OLLAMA_MODEL from the environment.")
     try:
         client.ensure_model_available()
     except OllamaModelNotFoundError:
@@ -159,6 +159,13 @@ overview_tab, briefing_tab, analyze_tab, tasks_tab, history_tab, automation_tab 
     ]
 )
 
+if selected_ai_mode == "hosted":
+    analysis_provider_description = "Hosted Cloudflare AI"
+elif selected_ai_mode == "byok":
+    analysis_provider_description = "the selected BYOK provider"
+else:
+    analysis_provider_description = "Local Ollama"
+
 
 def show_analysis(analysis: DocumentAnalysis) -> None:
     st.subheader("Summary")
@@ -201,6 +208,58 @@ def show_analysis(analysis: DocumentAnalysis) -> None:
             st.warning(blocker, icon=":material/warning:")
     else:
         st.info("No potential blockers were identified.")
+
+
+def show_extraction_report(report: ExtractionReport) -> None:
+    if report.total_pages is None or report.processed_pages is None:
+        pages = "not measured"
+    else:
+        pages = f"{report.processed_pages} of {report.total_pages}"
+    characters = (
+        f"{report.total_extracted_characters:,}"
+        if report.total_extracted_characters is not None
+        else "unknown"
+    )
+    if report.table_count is None:
+        tables = "not measured"
+    elif report.extracted_table_count is None:
+        tables = f"{report.table_count} detected; extracted count not measured"
+    else:
+        tables = f"{report.table_count} detected, {report.extracted_table_count} extracted"
+    images = (
+        str(report.image_resource_count)
+        if report.image_resource_count is not None
+        else "not measured"
+    )
+    if report.zero_text_pages is None:
+        zero_text_pages = "not measured"
+    elif report.zero_text_pages:
+        zero_text_pages = ", ".join(map(str, report.zero_text_pages))
+    else:
+        zero_text_pages = "none"
+    truncation = (
+        "yes"
+        if report.known_truncation
+        else "none known"
+        if report.known_truncation is False
+        else "unknown"
+    )
+    st.caption(
+        f"Extraction report for {report.original_filename} · "
+        f"Pages processed: {pages} · Extracted characters: {characters} · "
+        f"Tables: {tables} · Image resources/relationships detected: {images} · "
+        f"Zero-text pages: {zero_text_pages} · OCR: {report.ocr_status} · "
+        f"Extraction truncation: {truncation}"
+    )
+    if report.detected_structures is not None:
+        detected = ", ".join(report.detected_structures) or "none"
+        extracted = ", ".join(report.extracted_structures or []) or "none"
+        unsupported = ", ".join(report.unsupported_structures or []) or "none"
+        st.caption(f"DOCX structures detected: {detected}")
+        st.caption(f"DOCX structures extracted: {extracted}")
+        st.caption(f"Unsupported DOCX structures: {unsupported}")
+    for warning in report.warnings:
+        st.warning(warning)
 
 
 with overview_tab:
@@ -250,9 +309,7 @@ with briefing_tab:
             st.metric("Completed tasks", counts["completed"])
             st.metric("Overdue", len(briefing["overdue_tasks"]))
             st.metric("Analyzed today", activity["analyses_today"])
-        st.caption(
-            f"Briefing for {briefing['today']}. Counts and statuses come from SQLite."
-        )
+        st.caption(f"Briefing for {briefing['today']}. Counts and statuses come from SQLite.")
 
         deadline_columns = st.columns(3)
         with deadline_columns[0]:
@@ -344,9 +401,9 @@ with briefing_tab:
 with analyze_tab:
     st.subheader("Analyze a document")
     st.caption(
-        "Upload a .txt, .pdf, or .docx file, or paste text. Analysis uses only "
-        "the configured local Ollama model. Scanned PDFs that need OCR are not "
-        "supported yet."
+        "Upload a .txt, .pdf, or .docx file, or paste text. "
+        f"Analysis uses {analysis_provider_description}. Scanned PDFs that need "
+        "OCR are not supported yet."
     )
     document_title = st.text_input("Document title (optional)")
     uploaded_file = st.file_uploader(
@@ -356,24 +413,30 @@ with analyze_tab:
         max_upload_size=settings.max_document_size_mb,
     )
     uploaded_text: str | None = None
+    uploaded_report: ExtractionReport | None = None
     upload_error: str | None = None
     if uploaded_file is not None:
         try:
-            if uploaded_file.size > settings.max_document_size_bytes:
-                raise DocumentError("The document exceeds the configured size limit.")
-            uploaded_text = extract_document_text(
+            uploaded_text, uploaded_report = extract_document_with_report(
                 uploaded_file.getvalue(),
                 uploaded_file.name,
                 settings.max_document_size_bytes,
             )
         except DocumentError as exc:
             upload_error = str(exc)
+            uploaded_report = exc.extraction_report
             st.error(upload_error)
         else:
             with st.expander("Preview extracted text"):
                 st.text(uploaded_text[:4000])
                 if len(uploaded_text) > 4000:
-                    st.caption("Preview truncated; the full extracted text will be analyzed.")
+                    st.caption(
+                        "Preview truncated to 4,000 characters; this does not truncate "
+                        "the extracted text used for analysis."
+                    )
+
+        if uploaded_report is not None:
+            show_extraction_report(uploaded_report)
 
     pasted_text = st.text_area(
         "Or paste document text",
@@ -385,11 +448,11 @@ with analyze_tab:
         try:
             if uploaded_file is not None:
                 if pasted_text.strip():
-                    raise DocumentError(
-                        "Choose either an uploaded file or pasted text, not both."
-                    )
+                    raise DocumentError("Choose either an uploaded file or pasted text, not both.")
                 if upload_error is not None or uploaded_text is None:
-                    raise DocumentError(upload_error or "The uploaded document could not be extracted.")
+                    raise DocumentError(
+                        upload_error or "The uploaded document could not be extracted."
+                    )
                 source_text = uploaded_text
                 title = document_title.strip() or uploaded_file.name
             else:
@@ -409,15 +472,17 @@ with analyze_tab:
             analysis_id = repository.save_analysis(source_text, result, title)
             st.session_state["latest_analysis_id"] = analysis_id
             logger.info("Document analysis completed id=%s", analysis_id)
-            if not (
-                result.tasks or result.events or result.potential_blockers
-            ):
-                st.warning(
-                    "No tasks, events, or potential blockers were extracted. The "
-                    "document may contain no actionable content, or the model may "
-                    "have missed relevant information. Review the source and summary.",
-                    title="Review extraction",
-                )
+            if not (result.tasks or result.events or result.potential_blockers):
+                if should_review_empty_extraction(source_text, result):
+                    st.warning(
+                        "No tasks, events, or potential blockers were extracted "
+                        "despite actionable content. Review the source and summary.",
+                        title="Review extraction",
+                    )
+                else:
+                    st.success(
+                        "Analysis completed and saved locally. No actionable items were identified."
+                    )
             else:
                 st.success("Analysis completed and saved locally.")
         except (
@@ -463,9 +528,7 @@ with tasks_tab:
         if not tasks:
             st.info("No tasks match this filter.")
         for task in tasks:
-            with st.expander(
-                f"{task['description']} — {task['status'].replace('_', ' ').title()}"
-            ):
+            with st.expander(f"{task['description']} — {task['status'].replace('_', ' ').title()}"):
                 st.write(f"**Source:** {task['source_title'] or 'Untitled document'}")
                 st.write(f"**Owner:** {task['owner'] or 'Not specified'}")
                 st.write(f"**Deadline:** {task['deadline_text'] or 'Not specified'}")
@@ -474,7 +537,7 @@ with tasks_tab:
                     st.caption(f"Evidence: “{task['evidence']}”")
                 try:
                     source = task_service.source_analysis(task["source_document_id"])
-                except (DatabaseError, LookupError):
+                except DatabaseError, LookupError:
                     st.warning("The source analysis is unavailable.")
                 else:
                     st.caption(f"Source summary: {source['analysis'].summary}")
@@ -482,7 +545,7 @@ with tasks_tab:
                     if st.button("Reopen task", key=f"reopen-{task['id']}"):
                         try:
                             task_service.reopen(task["id"])
-                        except (DatabaseError, LookupError):
+                        except DatabaseError, LookupError:
                             logger.error("Could not reopen task")
                             st.error("This task could not be reopened.")
                         else:
@@ -491,7 +554,7 @@ with tasks_tab:
                     if st.button("Mark completed", key=f"complete-{task['id']}"):
                         try:
                             task_service.complete(task["id"])
-                        except (DatabaseError, LookupError):
+                        except DatabaseError, LookupError:
                             logger.error("Could not complete task")
                             st.error("This task could not be marked complete.")
                         else:
@@ -522,7 +585,7 @@ with history_tab:
             )
             try:
                 saved = repository.get_analysis(selected_analysis_id)
-            except (DatabaseError, LookupError):
+            except DatabaseError, LookupError:
                 logger.error("Could not load selected history item")
                 st.error("This saved analysis could not be loaded.")
             else:
@@ -538,9 +601,8 @@ with automation_tab:
         "are read; source files are never moved or changed."
     )
     saved_directory = repository.get_setting("document_input_dir")
-    configured_directory = (
-        saved_directory
-        or (str(settings.document_input_dir) if settings.document_input_dir else "")
+    configured_directory = saved_directory or (
+        str(settings.document_input_dir) if settings.document_input_dir else ""
     )
     with st.form("watched-folder-form"):
         folder_value = st.text_input(
@@ -605,19 +667,13 @@ with automation_tab:
 
         try:
             worker_status = repository.get_worker_status(monitor.directory_id)
-            recent_runs = repository.list_processing_runs(
-                monitor.directory_id, limit=20
-            )
+            recent_runs = repository.list_processing_runs(monitor.directory_id, limit=20)
             failed_files = repository.list_processing_files(
                 monitor.directory_id, limit=100, status="failed"
             )
             file_counts = repository.processing_file_counts(monitor.directory_id)
-            processing_file_count = repository.count_processing_runs(
-                monitor.directory_id
-            )
-            file_statuses = repository.list_processing_files(
-                monitor.directory_id, limit=1
-            )
+            processing_file_count = repository.count_processing_runs(monitor.directory_id)
+            file_statuses = repository.list_processing_files(monitor.directory_id, limit=1)
         except DatabaseError:
             logger.error("Could not load automatic processing status")
             st.error("Automatic processing history could not be loaded.")
