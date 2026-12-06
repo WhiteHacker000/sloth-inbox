@@ -5,7 +5,7 @@ The first milestone is intentionally a small, synchronous document-analysis appl
 ## Request flow
 
 1. `app.py` loads validated `Settings`, opens the SQLite `DocumentRepository`, and shows Ollama/model availability without blocking the rest of the dashboard.
-2. `document_service.py` validates pasted text and extracts manually uploaded UTF-8 `.txt`, selectable-text `.pdf`, or `.docx` content in memory. It checks the configured size limit before parsing, validates binary format signatures/container structure, rejects empty or malformed input, and returns plain text to the unchanged analyzer pipeline. PDF OCR is not supported.
+2. `document_service.py` validates pasted text and extracts manually uploaded UTF-8 `.txt`, selectable-text `.pdf`, or `.docx` content in memory. It checks the configured size limit before parsing, validates binary format signatures/container structure, rejects empty or malformed input, and returns text to the unchanged analyzer pipeline. DOCX body paragraph/table order is preserved. Section-specific headers and footers are emitted in a separately labeled group, not interleaved with body text because pagination does not establish a visual reading order. Shared story parts are emitted once with all section associations; first-page and even-page variants are included only when their settings enable them. Tables are rendered recursively with row and cell boundaries, and list labels are included only when numbering can be resolved. A serializable `ExtractionReport` distinguishes detected, extracted, and unsupported DOCX structures; unavailable metrics remain unknown. Text boxes, footnotes, endnotes, comments, tracked changes, content controls, and image content remain unsupported and are reported when detected. PDF page failures and zero-text pages are recorded. Image metrics count parser-exposed resources or relationships, not unique image bytes or visual occurrences. OCR is not run. Preview truncation is separate from extraction truncation.
 3. `analyzer.py` sends source text to `OllamaClient` with a system instruction that treats document content as untrusted and a Pydantic JSON schema.
 4. The response is parsed and validated as `DocumentAnalysis`. One corrective request is allowed after a malformed or schema-invalid response; further invalid output raises `AnalysisOutputError`.
 5. Only a validated analysis is persisted. The analysis and source text are stored in `analyses`; individual extracted tasks are stored in `tasks` with their source analysis ID.
@@ -32,7 +32,7 @@ The worker scans only the exact configured directory by default. Recursive trave
 - `backend/ai.py`: Ollama HTTP API, model availability checks, structured response format, and actionable local-service errors.
 - `backend/prompts.py`: reusable prompts and bounded correction prompt.
 - `backend/schemas.py`: strict Pydantic schemas and controlled task status/priority values.
-- `backend/document_service.py`: upload byte validation and local TXT/PDF/DOCX extraction, without inference or database access.
+- `backend/document_service.py`: upload byte validation and local TXT/PDF/DOCX extraction, including recursive DOCX tables and resolvable list labels, without inference or database access.
 - `backend/analyzer.py`: model orchestration and output validation, without persistence.
 - `backend/database.py`: parameterized SQLite queries and transactional persistence.
 - `backend/task_service.py`: task state operations.
